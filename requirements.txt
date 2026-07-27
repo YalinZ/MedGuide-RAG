@@ -1,0 +1,17 @@
+# ==========================================
+# 核心依赖 (Core Dependencies)
+# ==========================================
+streamlit>=1.30.0
+chromadb>=0.4.22
+dashscope>=1.14.0
+pymupdf>=1.23.0                  # 对应代码中的 import fitz
+langchain-text-splitters>=0.0.1  # 用于文本切块分片
+sentence-transformers>=2.2.2     # 本地嵌入模型加载与推理 (bge-large-zh-v1.5)
+
+# ==========================================
+# OCR 增强依赖 (可选)
+# 用于处理扫描版或图片形式 PDF 的 OCR 提取
+# ==========================================
+pdf2image>=1.17.0
+paddleocr>=2.7.0
+# paddlepaddle>=2.5.2            # paddleocr 的底层支撑框架 (CPU 版本)
