@@ -137,6 +137,7 @@ MedGuide-RAG/
 ├── .gitignore             # Git 忽略配置文件 (已忽略数据库目录、敏感 API Key 及版权 PDF)
 ├── requirements.txt       # 项目依赖包声明文件
 ├── README.md              # 项目中文说明文档 (本文件)
+├── evaluation.md          # 核心评测集与人工评测指标定义文档
 ├── data_prep.py           # 文本数据解析与切块预处理脚本
 ├── vector_store.py        # 语义向量转换及本地 ChromaDB 写入脚本
 ├── peek_db.py             # ChromaDB 向量数量及分片内容快捷预览脚本
@@ -145,6 +146,52 @@ MedGuide-RAG/
 ├── *.pdf                  # [本地放置] 临床指南源文件 (如 hypertensionguide.pdf)
 └── my_medical_db/         # [本地生成] ChromaDB 持久化向量数据库存储目录
 ```
+
+---
+
+## ⚖️ 人工评测体系 (Manual Evaluation)
+为了量化评估本系统的回答质量、临床安全性以及防幻觉能力，我们搭建了配套的评测体系。
+详见项目根目录下的 [evaluation.md](file:///c:/Users/ASUS/Desktop/MedGuide-RAG/evaluation.md)。其中包含：
+*   **🏆 核心评测集 (Golden Dataset)**：预填了事实抽取、跨段落推理、域外拒绝等典型考察维度的基准测试用例。
+*   **📊 评分与幻觉判定细则**：提供了 0-5 分医疗场景评分细则，指导团队统计“平均准确分”、“幻觉率”和“拒答合规率”以驱动系统优化。
+
+---
+
+## 🔥 踩坑复盘 (Challenges & Solutions)
+
+在系统的开发与部署过程中，我们总结了以下三个核心技术挑战及相应解决方案：
+
+1. **Hugging Face 连接超时导致 BGE 模型下载失败**
+   * **问题挑战**：首次运行向量库构建时，ChromaDB 会从 Hugging Face 官方服务器下载 `BAAI/bge-large-zh-v1.5` 模型权重。由于国内网络环境限制，频繁出现连接超时（Connection Timeout）和握手失败。
+   * **解决方案**：在代码入口处注入环境变量，强制切换至国内可靠的镜像站：
+     ```python
+     import os
+     os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+     ```
+     从而将下载耗时缩短至分钟级，并实现零丢包成功初始化。
+
+2. **纯文本 PDF 提取导致复杂的医学表格解析错乱**
+   * **问题挑战**：传统的纯文本 PDF 提取库（如简单的 PyMuPDF 按字符流读取）在面对临床指南中的诊断流程表、药物推荐对照表时，会使原本二维的结构信息混淆拼凑为一维文本，导致向量库匹配和 LLM 检索推理能力发生严重偏差。
+   * **解决方案**：升级文本解析管道。引入基于先进 Deep Learning 的 PDF 版面分析（Layout Analysis）与表格提取技术（如结合 `PaddleOCR` 识别及 `pdfplumber` 获取结构化边框），将指南中的表格单独识别并转换为可保持行列相对关系的 HTML `<table>` 字符串，再合并进入文本切块中，极大提高了表格场景下的问答准确度。
+
+3. **本地 Python 依赖过多导致环境冲突**
+   * **问题挑战**：ChromaDB 底层依赖大量的 C++ 编译组件（如 `hnswlib`），而 PaddleOCR 依赖特定版本的 `PaddlePaddle`，导致在本地公共环境（Global Environment）中安装时与其它已有项目发生包版本冲突、甚至是编译失败。
+   * **解决方案**：建立轻量级的 Conda 沙盒隔离环境。通过独立的虚拟沙盒环境进行依赖版本对齐，并输出当前专属的 `requirements.txt` 以保障多平台环境的一致性部署：
+     ```bash
+     conda create -n medguide-rag python=3.10
+     conda activate medguide-rag
+     pip install -r requirements.txt
+     ```
+
+---
+
+## 🚀 未来演进路线 (Future Roadmap)
+
+为了进一步提升本医疗 RAG 助手的实用价值与诊断精确度，我们规划了以下演进路线：
+
+- [ ] **引入 BGE-Reranker 重排序模型**：在 ChromaDB 向量初筛（Retrieve）出候选段落后，引入高精度的重排序（Rerank）模型对 Context 进行二次精细打分，将最相关的有效信息排在 Prompt 的最前列，削减 LLM 的长上下文注意力分散问题。
+- [ ] **探索多模态 RAG (Multimodal RAG)**：结合多模态大模型，使系统支持除纯文字指南外的辅助图片输入，例如能够读取、解析和检索医学影像图（X光、CT、超声截图）以及指南中的诊断算法流程图。
+- [ ] **接入 LangChain Memory 实现多轮对话记忆**：重构 `app.py` 的底层交互管道，利用 LangChain 的 `ConversationBufferWindowMemory` 机制，在给 Qwen 提交 Prompt 时附加窗口内的多轮历史问答上下文，使用户可以进行连贯的追问与多维度会诊探讨。
 
 ---
 

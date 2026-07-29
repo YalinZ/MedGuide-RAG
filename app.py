@@ -32,7 +32,13 @@ collection = init_db()
 # 2. 核心 RAG 逻辑 
 # ==========================================
 def medical_rag_query(user_question):
-    # 【检索匹配 (Retrieve)】
+    # 1. 紧急熔断机制 (Circuit Breaker)
+    emergency_keywords = ["自杀", "剧痛", "大出血", "休克", "呼吸困难", "窒息", "昏迷", "心脏骤停", "胸痛"]
+    for kw in emergency_keywords:
+        if kw in user_question:
+            return ":red[**🚨 检测到您可能处于紧急情况，请立即拨打 120 或前往最近的急诊科就诊！**]"
+
+    # 2. 【检索匹配 (Retrieve)】
     # 将用户问题向量化，前往 ChromaDB 计算余弦相似度，找出最匹配的前 3 个段落
     results = collection.query(
         query_texts=[user_question],
@@ -69,7 +75,11 @@ def medical_rag_query(user_question):
 # ==========================================
 # 3. 极简 UI 包装与部署 
 # ==========================================
-#st.set_page_config(page_title="临床指南 RAG 助手", page_icon="🏥")
+# 侧边栏免责声明与合规提示
+with st.sidebar:
+    st.markdown("### 🏥 医疗安全与合规")
+    st.warning("⚠️ 免责声明：本系统仅供医学交流参考，不作为最终诊断和临床用药依据。如有不适请及时就医。")
+
 st.title("🏥 专属医疗 RAG 助手")
 st.markdown("基于《临床诊疗指南》构建的智能问答系统 (本地知识库 + Qwen 驱动)")
 
