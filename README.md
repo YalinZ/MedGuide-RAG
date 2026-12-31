@@ -200,7 +200,7 @@ python -m unittest discover -s tests -v
 
 测试使用模拟模型响应、临时 PDF 和临时索引，不需要 API Key，也不下载 Embedding 权重或修改现有知识库。测试包含更新失败、发布失败、并发写锁、重复建库、热切换、回滚、否定范围与评测分母。
 
-v1.0.0 本地完整回归为 **59 项通过**。仅复现自动回归时，可在另一独立虚拟环境安装 `python -m pip install -r requirements-test.txt -c constraints-tested.txt`；这套轻量依赖使用模拟 Embedding，真实建库和问答仍按前文安装完整运行依赖。工作流不需要 PDF、API Key 或模型权重。
+v1.0.0 本地完整回归为 **59 项通过**。仅复现自动回归时，可在另一独立虚拟环境安装 `python -m pip install -r requirements-test.txt -c constraints-tested.txt`；这套轻量依赖使用模拟 Embedding，真实建库和问答仍按前文安装完整运行依赖。工作流为每个平台创建独立虚拟环境，避免运行器预装工具影响项目依赖检查；不需要 PDF、API Key 或模型权重。
 
 运行本地规则和真实检索评测：
 
