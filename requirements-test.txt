@@ -1,0 +1,7 @@
+# Offline tests inject a deterministic embedding function instead of loading BGE.
+# Use constraints-tested.txt with this file. Real usage needs requirements.txt.
+streamlit
+chromadb
+dashscope
+pymupdf
+langchain-text-splitters

@@ -1,110 +1,207 @@
-import os
-import sys
-from typing import List
+"""Build a versioned cosine index with source metadata; retain the legacy collection."""
 
-# 1. 确保国内镜像加速开启
-os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
-import chromadb
-from chromadb.utils import embedding_functions
-import fitz  # PyMuPDF
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from config import INDEX_SCHEMA_VERSION, PROJECT_ROOT, Settings
+from data_prep import CHUNKING_VERSION, extract_pdf_chunks
+from index_registry import index_writer_lock, publish_registry, read_registry, validate_collection
 
-# --- 第一部分：解析与切片 ---
-def extract_text_from_pdf(pdf_path: str) -> str:
-    """
-    从指定的 PDF 文件中提取所有文本内容。
 
-    参数:
-        pdf_path (str): PDF 文件的本地路径。
+def load_guides(manifest: Path) -> list[tuple[Path, str]]:
+    entries = json.loads(manifest.read_text(encoding="utf-8"))
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("指南清单必须是非空 JSON 数组")
+    guides = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(key), str) and entry[key].strip() for key in ("path", "title")
+        ):
+            raise ValueError("每条指南必须提供非空 path 和 title")
+        path = Path(entry["path"])
+        guides.append(((manifest.parent / path).resolve(), entry["title"].strip()))
+    if len({path for path, _ in guides}) != len(guides):
+        raise ValueError("指南清单包含重复文件")
+    return guides
 
-    返回:
-        str: 提取出的全部文本文档内容。
-        
-    异常:
-        RuntimeError: 当 PDF 打开或读取失败时抛出。
-    """
-    try:
-        doc = fitz.open(pdf_path)
-        text = "".join([page.get_text() for page in doc])
-        return text
-    except Exception as e:
-        raise RuntimeError(f"解析 PDF 文件 '{pdf_path}' 失败: {str(e)}")
 
-def chunk_medical_text(text: str) -> List[str]:
-    """
-    对输入的医学文本进行语义切块处理，以便进行向量化和检索。
+def _fingerprint(settings: Settings, guides: list[tuple[Path, str]]) -> tuple[str, list[dict]]:
+    """文件内容、指南名、模型和切块策略共同决定一个可重现的版本。"""
+    sources = [
+        {"source": path.name, "title": title, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        for path, title in guides
+    ]
+    payload = {
+        "schema": INDEX_SCHEMA_VERSION, "chunking": CHUNKING_VERSION,
+        "embedding_model": settings.embedding_model,
+        "sources": sorted(sources, key=lambda item: (item["source"], item["title"], item["sha256"])),
+    }
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return digest, sources
 
-    参数:
-        text (str): 待切分的原始文本文档。
 
-    返回:
-        List[str]: 切分后的语义文本块列表。
-        
-    异常:
-        RuntimeError: 当文本分片器执行失败时抛出。
-    """
-    try:
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500, chunk_overlap=50,
-            separators=["\n\n", "\n", "。", "！", "？", "，", " "]
+def build_index(settings: Settings, manifest: Path, rebuild: bool = False, reuse_embeddings: bool = True) -> int:
+    """构建完整快照后发布；失败、重复执行和删除文档都不会污染活动集合。"""
+    import chromadb
+    from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+
+    with index_writer_lock(settings):
+        guides = load_guides(manifest)
+        fingerprint, sources = _fingerprint(settings, guides)
+        client = chromadb.PersistentClient(path=str(settings.db_path))
+        registry = read_registry(settings)
+        names = [item if isinstance(item, str) else item.name for item in client.list_collections()]
+        active_name = registry["active"] if registry else settings.collection_name
+        history = registry["history"] if registry else []
+        reusable = None
+        if active_name in names:
+            active = client.get_collection(active_name, embedding_function=None)
+            if not rebuild and (active.metadata or {}).get("fingerprint") == fingerprint:
+                validate_collection(active, settings)
+                if active.count() != active.metadata.get("chunk_count"):
+                    raise ValueError("活动索引记录数异常，请修复或使用 --rebuild 重建")
+                print("资料和配置未变化，复用当前索引。")
+                return active.count()
+            if not rebuild:
+                raise ValueError("资料已变化或已有旧版集合，请使用 --rebuild 发布新版本（保留当前版本）")
+            # 为早期没有登记文件的 v2 集合保留回滚入口。
+            if not registry:
+                try:
+                    validate_collection(active, settings)
+                except ValueError:
+                    # 失败或不兼容的旧集合保留在磁盘，但不能登记为可回滚版本。
+                    history = []
+                else:
+                    history = [{"name": active_name, "chunk_count": active.count(), "fingerprint": "legacy-v2"}]
+            if reuse_embeddings and (active.metadata or {}).get("chunking_version") == CHUNKING_VERSION:
+                try:
+                    validate_collection(active, settings)
+                except ValueError:
+                    pass  # 模型或切块配置不兼容时必须重新计算，不能混用向量空间。
+                else:
+                    reusable = active
+        elif registry:
+            raise ValueError("登记的活动集合不存在，请恢复数据或回滚，不自动覆盖登记记录")
+
+        chunks = []
+        for (path, title), source in zip(guides, sources):
+            extracted = extract_pdf_chunks(path, title)
+            if any(chunk.metadata["file_sha256"] != source["sha256"] for chunk in extracted):
+                raise ValueError("解析期间 PDF 发生变化，请重新执行")
+            chunks.extend(extracted)
+            print(f"{title}：{len(extracted)} 个逐页知识块")
+        if _fingerprint(settings, guides)[0] != fingerprint:
+            raise ValueError("解析期间资料发生变化，请重新执行")
+        if len({chunk.id for chunk in chunks}) != len(chunks):
+            raise ValueError("资料清单产生重复文档身份，请检查同名同内容的指南")
+        embedding = SentenceTransformerEmbeddingFunction(model_name=settings.embedding_model)
+        # 物理集合使用独立名称。此后即使模型计算、写入或发布失败，也不删除旧版本。
+        name = f"{settings.collection_name[:100]}__{uuid4().hex[:16]}"
+        metadata = {
+            "distance_metric": "cosine", "schema_version": INDEX_SCHEMA_VERSION,
+            "embedding_model": settings.embedding_model, "index_status": "building",
+            "fingerprint": fingerprint, "chunk_count": len(chunks),
+            "chunking_version": CHUNKING_VERSION,
+            "sources_json": json.dumps(sources, ensure_ascii=False, sort_keys=True),
+        }
+        collection = client.create_collection(
+            name=name, embedding_function=embedding, metadata=metadata,
+            configuration={"hnsw": {"space": "cosine"}},
         )
-        return text_splitter.split_text(text)
-    except Exception as e:
-        raise RuntimeError(f"文本切块分割失败: {str(e)}")
+        reused_count = 0
+        for offset in range(0, len(chunks), 64):
+            # 限定每批记录数，控制大模型 Embedding 的峰值内存；失败时仍不发布。
+            batch = chunks[offset:offset + 64]
+            cached = {}
+            if reusable is not None:
+                previous = reusable.get(ids=[chunk.id for chunk in batch], include=["embeddings"])
+                vectors = previous.get("embeddings")
+                if vectors is not None:
+                    cached = dict(zip(previous["ids"], vectors))
+            # ID 包含文件哈希、标题、页码和切片内容；仅复制同模型/同策略/同 ID 的向量。
+            # 仍然写入新集合，因此复用不影响快照隔离，也不会把删除的指南带入新版本。
+            reused = [chunk for chunk in batch if chunk.id in cached]
+            missing = [chunk for chunk in batch if chunk.id not in cached]
+            if reused:
+                collection.add(
+                    ids=[chunk.id for chunk in reused], documents=[chunk.text for chunk in reused],
+                    metadatas=[chunk.metadata for chunk in reused],
+                    embeddings=[cached[chunk.id] for chunk in reused],
+                )
+                reused_count += len(reused)
+            if missing:
+                collection.add(
+                    ids=[chunk.id for chunk in missing], documents=[chunk.text for chunk in missing],
+                    metadatas=[chunk.metadata for chunk in missing],
+                )
+            print(f"向量写入进度：{min(offset + 64, len(chunks))}/{len(chunks)}", flush=True)
+        if collection.count() != len(chunks):
+            raise ValueError("新索引记录数校验失败，未发布")
+        collection.modify(metadata={**metadata, "index_status": "ready", "reused_chunks": reused_count,
+                                    "embedded_chunks": len(chunks) - reused_count})
+        validate_collection(collection, settings)
+        record = {
+            "name": name, "fingerprint": fingerprint, "chunk_count": len(chunks),
+            "embedding_model": settings.embedding_model, "sources": sources,
+            "reused_chunks": reused_count, "embedded_chunks": len(chunks) - reused_count,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        publish_registry(settings, {
+            "registry_version": 1, "logical_name": settings.collection_name,
+            "active": name, "history": [*history, record],
+        })
+        print(f"已发布版本：{name}")
+        return len(chunks)
 
-def main() -> None:
-    """
-    项目初始化主逻辑：解析本地临床指南 PDF 文件，执行文本切块，并存入本地 ChromaDB 向量数据库。
-    """
-    pdf_files: List[str] = ["hypertensionguide.pdf", "diabetesguide.pdf"]
-    real_medical_chunks: List[str] = []
 
-    print("正在解析真实的 PDF 指南并进行语义切片...")
-    for file in pdf_files:
-        try:
-            text = extract_text_from_pdf(file)
-            chunks = chunk_medical_text(text)
-            real_medical_chunks.extend(chunks)
-            print(f"✅ 成功从 {file} 切分出 {len(chunks)} 个知识块")
-        except Exception as e:
-            print(f"❌ 读取/切分 {file} 失败，请检查文件是否存在及格式。报错: {e}")
+def rollback_index(settings: Settings, version: str) -> None:
+    """只允许切换到登记过、完整且与当前模型兼容的版本；回滚不写向量。"""
+    import chromadb
 
-    if len(real_medical_chunks) > 0:
-        print(f"\n准备将总计 {len(real_medical_chunks)} 个真实知识块向量化...")
-        
-        # 1. 尝试连接 ChromaDB 向量数据库
-        try:
-            client = chromadb.PersistentClient(path="./my_medical_db")
-        except Exception as e:
-            print(f"❌ 无法连接至本地 ChromaDB 数据库，请检查读写权限或是否被其他程序占用。报错: {e}")
-            sys.exit(1)
-            
-        # 2. 尝试加载本地/缓存的向量嵌入模型
-        try:
-            embedding_func = embedding_functions.SentenceTransformerEmbeddingFunction(
-                model_name="BAAI/bge-large-zh-v1.5"
-            )
-            collection = client.get_or_create_collection(
-                name="medical_docs",
-                embedding_function=embedding_func
-            )
-        except Exception as e:
-            print(f"❌ 向量嵌入模型加载或 Collection 初始化失败。报错: {e}")
-            sys.exit(1)
-        
-        # 3. 生成 ID 并批量推入向量数据库
-        ids = [f"real_doc_{i}" for i in range(len(real_medical_chunks))]
-        
-        try:
-            print("🧠 正在进行高维向量转换并写入硬盘（这可能需要 1-3 分钟，请耐心等待）...")
-            collection.add(documents=real_medical_chunks, ids=ids)
-            print("🎉 恭喜！真实的“本地医学大脑”已构建完毕！")
-        except Exception as e:
-            print(f"❌ 数据向量化并持久化写入数据库失败。报错: {e}")
-            sys.exit(1)
-    else:
-        print("没有提取到任何有效文本，请检查 PDF 指南文件内容。")
+    with index_writer_lock(settings):
+        registry = read_registry(settings)
+        record = next((item for item in registry["history"] if item["name"] == version), None) if registry else None
+        if record is None:
+            raise ValueError("找不到登记版本，请先使用 --list-versions")
+        client = chromadb.PersistentClient(path=str(settings.db_path))
+        collection = client.get_collection(version, embedding_function=None)
+        validate_collection(collection, settings)
+        if collection.count() != record["chunk_count"]:
+            raise ValueError("回滚目标记录数不一致，拒绝切换")
+        publish_registry(settings, {**registry, "active": version})
 
-if __name__ == '__main__':
-    main()
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="建立带指南名称和 PDF 页码的 cosine 索引")
+    parser.add_argument("--manifest", type=Path, default=PROJECT_ROOT / "guides.json")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--rebuild", action="store_true", help="构建并发布新快照，保留旧版本")
+    action.add_argument("--list-versions", action="store_true", help="显示活动版本和历史版本")
+    action.add_argument("--rollback", metavar="VERSION", help="切换到已登记的完整版本")
+    parser.add_argument("--no-reuse", action="store_true", help="配合 --rebuild 强制重新计算所有向量")
+    args = parser.parse_args()
+    try:
+        settings = Settings.from_env()
+        if args.no_reuse and not args.rebuild:
+            raise ValueError("--no-reuse 必须配合 --rebuild，避免未变化资料被直接复用整个版本")
+        if args.list_versions:
+            print(json.dumps(read_registry(settings), ensure_ascii=False, indent=2))
+            return 0
+        if args.rollback:
+            rollback_index(settings, args.rollback)
+            print(f"已回滚到：{args.rollback}")
+            return 0
+        count = build_index(settings, args.manifest.resolve(), args.rebuild, reuse_embeddings=not args.no_reuse)
+    except Exception as exc:
+        print(f"建库失败：{exc}")
+        return 1
+    print(f"建库完成：{count} 个知识块。后续查询自动读取活动版本；修改环境配置仍需重启服务。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

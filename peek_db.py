@@ -1,20 +1,27 @@
-import chromadb
+"""Inspect the configured collection without loading an embedding model."""
 
-# 1. 连接到你之前存储的数据库
-client = chromadb.PersistentClient(path="./my_medical_db")
+from config import Settings
+from index_registry import active_collection_name
 
-# 2. 获取对应的集合
-collection = client.get_collection(name="medical_docs")
 
-# 3. 预览前 10 个存储的知识块
-# peek() 方法可以快速查看数据库里的前几条记录
-preview_data = collection.peek(limit=10) 
+def main():
+    import chromadb
 
-print("🔍 正在从向量数据库中提取知识块预览：")
-for i, doc in enumerate(preview_data['documents']):
-    print(f"\n--- 知识块 {i+1} ---")
-    print(doc)
+    settings = Settings.from_env()
+    try:
+        client = chromadb.PersistentClient(path=str(settings.db_path))
+        name = active_collection_name(settings)
+        collection = client.get_collection(name, embedding_function=None)
+        print(f"逻辑索引：{settings.collection_name}；活动集合：{name}；记录数：{collection.count()}")
+        print("索引配置：", collection.metadata)
+        preview = collection.peek(limit=10)
+        for text, metadata in zip(preview["documents"], preview["metadatas"]):
+            print(metadata, text, sep="\n")
+    except Exception as exc:
+        print(f"读取失败：{exc}。请先运行 python vector_store.py。")
+        return 1
+    return 0
 
-# 4. 如果你想查看总数，确认一下是不是 1264 个
-count = collection.count()
-print(f"\n✅ 数据库中当前总共有 {count} 个知识块。")
+
+if __name__ == "__main__":
+    raise SystemExit(main())

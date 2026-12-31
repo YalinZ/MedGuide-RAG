@@ -1,0 +1,15 @@
+{
+  "annotation_status": "source_located_not_expert_reviewed",
+  "sources": [
+    {
+      "path": "../hypertensionguide.pdf",
+      "sha256": "9dd60c67f901276fed844655b71abcc50ef4a8fe043944611436b7cd87610509",
+      "pdf_pages": 46
+    },
+    {
+      "path": "../diabetesguide.pdf",
+      "sha256": "4884c911879af5aa55a5f5cbd825fdedec0b168c34fde8781bc39d35b4b00c22",
+      "pdf_pages": 124
+    }
+  ]
+}
