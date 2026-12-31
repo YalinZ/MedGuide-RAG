@@ -74,7 +74,9 @@ class PdfTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             manifest = Path(folder) / "guides.json"
             manifest.write_text('[{"path":"guide.pdf", "title":"Guide 2026"}]', encoding="utf-8")
-            self.assertEqual(load_guides(manifest), [(Path(folder) / "guide.pdf", "Guide 2026")])
+            # Windows CI 的 TEMP 可能使用 RUNNER~1 等短路径；契约比较的是规范路径。
+            expected_path = (Path(folder) / "guide.pdf").resolve()
+            self.assertEqual(load_guides(manifest), [(expected_path, "Guide 2026")])
             for invalid in ([], {}, [{"path": "guide.pdf"}],
                             [{"path": "guide.pdf", "title": " "}],
                             [{"path": "guide.pdf", "title": "A"}, {"path": "guide.pdf", "title": "B"}]):
